@@ -1,0 +1,681 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+  <meta charset="UTF-8" />
+  <meta name="viewport" content="width=device-width, initial-scale=1.0" />
+  <title>Ledger – Shared Expenses</title>
+  <script src="https://unpkg.com/react@18/umd/react.production.min.js" crossorigin></script>
+  <script src="https://unpkg.com/react-dom@18/umd/react-dom.production.min.js" crossorigin></script>
+  <script src="https://unpkg.com/@babel/standalone/babel.min.js"></script>
+  <style>
+    body { margin: 0; background: #f5f4f0; font-family: 'Helvetica Neue', Helvetica, Arial, sans-serif; }
+  </style>
+</head>
+<body>
+  <div id="root"></div>
+
+  <script type="text/babel">
+    const { useState, useEffect, useMemo } = React;
+
+    // ---- Storage: reads/writes to api.php in same folder ----
+    const API = 'api.php';
+
+    async function storageLoad() {
+      try {
+        const res = await fetch(API);
+        if (!res.ok) return null;
+        return await res.json();
+      } catch { return null; }
+    }
+
+    async function storageSave(categories, entries, names) {
+      try {
+        await fetch(API, {
+          method: 'POST',
+          headers: { 'Content-Type': 'application/json' },
+          body: JSON.stringify({ categories, entries, names })
+        });
+      } catch (e) { console.error('Save failed:', e); }
+    }
+
+    // ---- Helpers ----
+    const fmt       = (n) => `€${Math.abs(n).toFixed(2)}`;
+    const fmtSigned = (n) => n >= 0 ? `+€${n.toFixed(2)}` : `-€${Math.abs(n).toFixed(2)}`;
+    const fmtDate   = (iso) => { if (!iso) return ''; const [y,m,d] = iso.split('-'); return `${d}/${m}/${y}`; };
+    const MONTHS    = ['Jan','Feb','Mar','Apr','May','Jun','Jul','Aug','Sep','Oct','Nov','Dec'];
+    const today     = () => new Date().toISOString().slice(0, 10);
+
+    const defaultCategories = [
+      { id: '1', name: 'Housing',          splitA: 50, splitB: 50 },
+      { id: '2', name: 'Food & Groceries', splitA: 50, splitB: 50 },
+      { id: '3', name: 'Transport',        splitA: 50, splitB: 50 },
+    ];
+    const defaultNames = { a: 'You', b: 'Partner' };
+
+    // ---- dd/mm/yyyy date input ----
+    // Stores value as ISO yyyy-mm-dd, displays as dd/mm/yyyy text input
+    function DateInput({ value, onChange, style }) {
+      // value is ISO: "2025-03-15" or ""
+      const [raw, setRaw] = React.useState(() => value ? fmtDate(value) : '');
+
+      // Keep raw in sync if parent changes value externally
+      React.useEffect(() => { setRaw(value ? fmtDate(value) : ''); }, [value]);
+
+      function commit(str) {
+        // Accept dd/mm/yyyy or dd-mm-yyyy
+        const clean = str.replace(/[-\.]/g, '/').trim();
+        const m = clean.match(/^(\d{1,2})\/(\d{1,2})\/(\d{4})$/);
+        if (m) {
+          const iso = `${m[3]}-${m[2].padStart(2,'0')}-${m[1].padStart(2,'0')}`;
+          // Validate it's a real date
+          const d = new Date(iso);
+          if (!isNaN(d.getTime())) { onChange(iso); setRaw(fmtDate(iso)); return; }
+        }
+        // Invalid — revert to last good value
+        setRaw(value ? fmtDate(value) : '');
+      }
+
+      return (
+        <input
+          type="text"
+          placeholder="dd/mm/yyyy"
+          value={raw}
+          style={style}
+          onChange={e => setRaw(e.target.value)}
+          onBlur={e => commit(e.target.value)}
+          onKeyDown={e => { if (e.key === 'Enter') { e.preventDefault(); commit(e.target.value); } }}
+          maxLength={10}
+        />
+      );
+    }
+
+    // ---- App ----
+    function App() {
+      const [tab,            setTab]            = useState('dashboard');
+      const [categories,     setCategoriesRaw]  = useState(defaultCategories);
+      const [entries,        setEntriesRaw]      = useState([]);
+      const [names,          setNamesRaw]        = useState(defaultNames);
+      const [loading,        setLoading]         = useState(true);
+      const [saveIndicator,  setSaveIndicator]   = useState('');
+
+      const [catForm,    setCatForm]    = useState({ name: '', splitA: 50, editId: null });
+      const [catError,   setCatError]   = useState('');
+      const [entForm,    setEntForm]    = useState({ date: today(), value: '', categoryId: '', person: 'a', comment: '' });
+      const [entError,   setEntError]   = useState('');
+      const [reportYear, setReportYear] = useState(new Date().getFullYear());
+      const [reportCat,  setReportCat]  = useState('all');
+      const [byCatMonth, setByCatMonth] = useState('all');
+      const [editingId,  setEditingId]  = useState(null);
+      const [editForm,   setEditForm]   = useState({});
+      const [sortCol,    setSortCol]    = useState('date');
+      const [sortDir,    setSortDir]    = useState('desc');
+      const [importError,   setImportError]   = useState('');
+      const [importSuccess, setImportSuccess] = useState('');
+      const [pendingImport, setPendingImport] = useState(null);
+      const [nameForm,   setNameForm]   = useState(defaultNames);
+
+      // Load on mount
+      useEffect(() => {
+        storageLoad().then(data => {
+          const cats = data?.categories ?? defaultCategories;
+          const ents = data?.entries    ?? [];
+          const nms  = data?.names      ?? defaultNames;
+          setCategoriesRaw(cats);
+          setEntriesRaw(ents);
+          setNamesRaw(nms);
+          setNameForm(nms);
+          if (ents.length > 0) setEntForm(f => ({ ...f, person: ents[ents.length - 1].person }));
+          setLoading(false);
+        });
+      }, []);
+
+      // Persist helpers
+      function persist(cats, ents, nms) {
+        storageSave(cats, ents, nms).then(() => {
+          setSaveIndicator('Saved ✓');
+          setTimeout(() => setSaveIndicator(''), 1500);
+        });
+      }
+      const setCategories = (v) => { setCategoriesRaw(v);  persist(v, entries,    names);  };
+      const setEntries    = (v) => { setEntriesRaw(v);     persist(categories, v, names);  };
+      const setNames      = (v) => { setNamesRaw(v);       persist(categories, entries, v);};
+
+      // ---- Category actions ----
+      function saveCategory() {
+        if (!catForm.name.trim()) return setCatError('Name is required.');
+        const splitA = parseInt(catForm.splitA);
+        if (isNaN(splitA) || splitA < 0 || splitA > 100) return setCatError('Split must be 0–100.');
+        setCatError('');
+        if (catForm.editId) {
+          setCategories(categories.map(c => c.id === catForm.editId ? { ...c, name: catForm.name.trim(), splitA, splitB: 100 - splitA } : c));
+        } else {
+          setCategories([...categories, { id: Date.now().toString(), name: catForm.name.trim(), splitA, splitB: 100 - splitA }]);
+        }
+        setCatForm({ name: '', splitA: 50, editId: null });
+      }
+      function editCategory(c) { setCatForm({ name: c.name, splitA: c.splitA, editId: c.id }); setCatError(''); }
+      function deleteCategory(id) {
+        if (entries.some(e => e.categoryId === id)) return setCatError("Can't delete: category has entries.");
+        setCategories(categories.filter(c => c.id !== id));
+      }
+
+      // ---- Entry actions ----
+      function saveEntry() {
+        if (!entForm.date) return setEntError('Date is required.');
+        const value = parseFloat(entForm.value);
+        if (entForm.value === '' || isNaN(value) || value < 0) return setEntError('Valid value (0 or more) required.');
+        if (!entForm.categoryId) return setEntError('Category is required.');
+        setEntError('');
+        setEntries([...entries, { id: Date.now().toString(), ...entForm, value }]);
+        setEntForm(f => ({ date: today(), value: '', categoryId: '', person: f.person, comment: '' }));
+      }
+      function deleteEntry(id)  { setEntries(entries.filter(e => e.id !== id)); }
+      function startEdit(e)     { setEditingId(e.id); setEditForm({ date: e.date, value: e.value.toString(), categoryId: e.categoryId, person: e.person, comment: e.comment || '' }); }
+      function saveEdit(id) {
+        const value = parseFloat(editForm.value);
+        if (!editForm.date || isNaN(value) || value < 0 || !editForm.categoryId) return;
+        setEntries(entries.map(e => e.id === id ? { ...e, ...editForm, value } : e));
+        setEditingId(null);
+      }
+
+      function toggleSort(col) {
+        if (sortCol === col) setSortDir(d => d === 'asc' ? 'desc' : 'asc');
+        else { setSortCol(col); setSortDir('asc'); }
+      }
+      function SortTh({ col, label, style }) {
+        const active = sortCol === col;
+        const arrow  = active ? (sortDir === 'asc' ? ' ↑' : ' ↓') : ' ↕';
+        return (
+          <th onClick={() => toggleSort(col)} style={{ cursor:'pointer', userSelect:'none', whiteSpace:'nowrap', color: active ? '#4a7c59' : '#999', ...style }}>
+            {label}<span style={{ opacity: active ? 1 : 0.35, fontSize:10 }}>{arrow}</span>
+          </th>
+        );
+      }
+      const reportData = useMemo(() => {
+        const year     = reportYear.toString();
+        const filtered = entries.filter(e => e.date.slice(0,4) === year && (reportCat === 'all' || e.categoryId === reportCat));
+        const actualA  = filtered.filter(e => e.person === 'a').reduce((s,e) => s + e.value, 0);
+        const actualB  = filtered.filter(e => e.person === 'b').reduce((s,e) => s + e.value, 0);
+        const total    = actualA + actualB;
+        let owedA = 0, owedB = 0;
+        filtered.forEach(e => {
+          const cat = categories.find(c => c.id === e.categoryId);
+          const sA  = cat ? cat.splitA / 100 : 0.5;
+          owedA += e.value * sA;
+          owedB += e.value * (1 - sA);
+        });
+        const balA = actualA - owedA;
+        const balB = actualB - owedB;
+
+        const mf = byCatMonth === 'all' ? filtered : filtered.filter(e => parseInt(e.date.slice(5,7)) === parseInt(byCatMonth));
+        const byCat = categories.map(cat => {
+          const ce   = mf.filter(e => e.categoryId === cat.id);
+          const catA = ce.filter(e => e.person === 'a').reduce((s,e) => s + e.value, 0);
+          const catB = ce.filter(e => e.person === 'b').reduce((s,e) => s + e.value, 0);
+          return { cat, catA, catB, catTotal: catA + catB };
+        }).filter(x => x.catTotal > 0);
+
+        const byCatTotalA = byCat.reduce((s,x) => s + x.catA, 0);
+        const byCatTotalB = byCat.reduce((s,x) => s + x.catB, 0);
+        const byCatTotal  = byCat.reduce((s,x) => s + x.catTotal, 0);
+
+        let settlement = null;
+        if (Math.abs(balA) > 0.01) settlement = balA > 0 ? `${names.b} owes ${names.a} €${balA.toFixed(2)}` : `${names.a} owes ${names.b} €${Math.abs(balA).toFixed(2)}`;
+        else if (total > 0) settlement = 'All settled up! ✓';
+
+        return { actualA, actualB, total, owedA, owedB, balA, balB, byCat, byCatTotalA, byCatTotalB, byCatTotal, filtered, settlement };
+      }, [entries, categories, reportYear, reportCat, byCatMonth, names]);
+
+      const years = useMemo(() => {
+        const ys = new Set(entries.map(e => e.date.slice(0,4)));
+        ys.add(new Date().getFullYear().toString());
+        return Array.from(ys).sort().reverse();
+      }, [entries]);
+
+      const tabs = [
+        { id: 'dashboard',  label: 'Dashboard',   icon: '◎' },
+        { id: 'categories', label: 'Categories',  icon: '⊞' },
+        { id: 'entries',    label: 'Add Expense', icon: '＋' },
+        { id: 'history',    label: 'History',     icon: '≡' },
+        { id: 'settings',   label: 'Settings',    icon: '⚙' },
+      ];
+
+      if (loading) return (
+        <div style={{ minHeight:'100vh', background:'#f5f4f0', display:'flex', alignItems:'center', justifyContent:'center', flexDirection:'column', gap:16 }}>
+          <div style={{ fontSize:24, fontWeight:700 }}>Ledger</div>
+          <div style={{ fontSize:14, color:'#999' }}>Loading your data…</div>
+        </div>
+      );
+
+      return (
+        <div style={{ fontFamily:'Helvetica Neue, Helvetica, Arial, sans-serif', minHeight:'100vh', background:'#f5f4f0', color:'#1a1a1a' }}>
+          <style>{`
+            * { box-sizing:border-box; margin:0; padding:0; }
+            input,select,textarea { background:#fff; border:1.5px solid #ddd9d0; color:#1a1a1a; border-radius:8px; padding:10px 14px; font-family:inherit; font-size:15px; width:100%; outline:none; transition:border-color .2s,box-shadow .2s; }
+            input:focus,select:focus { border-color:#4a7c59; box-shadow:0 0 0 3px rgba(74,124,89,.1); }
+            select option { background:#fff; }
+            button { cursor:pointer; font-family:inherit; transition:all .2s; }
+            .btn-gold   { background:#4a7c59; color:#fff; border:none; padding:10px 24px; font-size:14px; font-weight:600; border-radius:8px; }
+            .btn-gold:hover { background:#3a6448; }
+            .btn-ghost  { background:transparent; border:1.5px solid #ddd9d0; color:#666; padding:8px 16px; font-size:13px; border-radius:8px; }
+            .btn-ghost:hover { border-color:#4a7c59; color:#4a7c59; }
+            .btn-danger { background:transparent; border:1.5px solid #f0c8c0; color:#c0504a; padding:5px 10px; font-size:12px; border-radius:6px; }
+            .btn-danger:hover { background:#fdf0ee; }
+            .btn-edit   { background:transparent; border:1.5px solid #ddd9d0; color:#888; padding:5px 10px; font-size:12px; border-radius:6px; }
+            .btn-edit:hover { border-color:#4a7c59; color:#4a7c59; }
+            .btn-save   { background:#4a7c59; color:#fff; border:none; padding:5px 10px; font-size:12px; font-weight:600; border-radius:6px; }
+            .btn-save:hover { background:#3a6448; }
+            .card { background:#fff; border:1px solid #e8e4dc; border-radius:12px; padding:24px; box-shadow:0 1px 4px rgba(0,0,0,.05); }
+            input[type=range] { -webkit-appearance:none; appearance:none; height:4px; background:#e0dcd4; border-radius:2px; border:none; box-shadow:none; padding:0; }
+            input[type=range]::-webkit-slider-thumb { -webkit-appearance:none; width:18px; height:18px; background:#4a7c59; border-radius:50%; cursor:pointer; }
+            table { width:100%; border-collapse:collapse; }
+            th { text-align:left; padding:8px 12px; font-size:11px; color:#999; border-bottom:1px solid #eee; font-weight:600; letter-spacing:.8px; text-transform:uppercase; }
+            td { padding:9px 12px; border-bottom:1px solid #f0ece4; font-size:14px; vertical-align:middle; }
+            tr:last-child td { border-bottom:none; }
+            tbody tr:hover td { background:#fafaf8; }
+            tfoot td { border-top:2px solid #e0dcd4 !important; border-bottom:none !important; font-weight:700; background:#fafaf8 !important; }
+            .edit-row td { background:#f0f7f3 !important; }
+            .edit-input { padding:5px 8px !important; font-size:13px !important; border-radius:6px !important; }
+            ::-webkit-scrollbar { width:6px; } ::-webkit-scrollbar-track { background:#f5f4f0; } ::-webkit-scrollbar-thumb { background:#ddd; border-radius:3px; }
+            .fade-in { animation:fadeIn .25s ease; }
+            @keyframes fadeIn { from{opacity:0;transform:translateY(5px)} to{opacity:1;transform:none} }
+          `}</style>
+
+          <div style={{ maxWidth:800, margin:'0 auto', padding:'0 0 80px' }}>
+
+            {/* HEADER */}
+            <div style={{ padding:'28px 24px 18px', borderBottom:'1px solid #e8e4dc', display:'flex', alignItems:'baseline', gap:12, background:'#fff' }}>
+              <span style={{ fontSize:24, fontWeight:700, letterSpacing:-0.5 }}>Ledger</span>
+              <span style={{ fontSize:16, color:'#4a7c59', opacity:0.4 }}>◆</span>
+              <span style={{ fontSize:14, color:'#999' }}>shared expenses</span>
+              <div style={{ marginLeft:'auto', display:'flex', alignItems:'center', gap:12 }}>
+                {saveIndicator && <span style={{ fontSize:12, color:'#4a7c59', fontWeight:600 }}>{saveIndicator}</span>}
+                <span style={{ fontSize:13, color:'#666' }}>{names.a} & {names.b}</span>
+              </div>
+            </div>
+
+            <div style={{ padding:'24px 16px' }} className="fade-in" key={tab}>
+
+              {/* ===== DASHBOARD ===== */}
+              {tab === 'dashboard' && (
+                <div style={{ display:'flex', flexDirection:'column', gap:20 }}>
+                  <div style={{ display:'flex', gap:12 }}>
+                    <select value={reportYear} onChange={e => setReportYear(parseInt(e.target.value))} style={{ flex:1 }}>
+                      {years.map(y => <option key={y} value={y}>{y}</option>)}
+                    </select>
+                    <select value={reportCat} onChange={e => setReportCat(e.target.value)} style={{ flex:2 }}>
+                      <option value="all">All categories</option>
+                      {categories.map(c => <option key={c.id} value={c.id}>{c.name}</option>)}
+                    </select>
+                  </div>
+
+                  {reportData.settlement && (
+                    <div style={{ background:'#fff', border:`1.5px solid ${reportData.balA > 0.01 ? '#c8e6d0' : reportData.balA < -0.01 ? '#f5d0cc' : '#c8e6d0'}`, borderRadius:10, padding:'16px 20px', textAlign:'center' }}>
+                      <div style={{ fontSize:11, color:'#999', marginBottom:6, letterSpacing:1, fontWeight:600, textTransform:'uppercase' }}>Settlement</div>
+                      <div style={{ fontWeight:700, fontSize:18, color: reportData.balA > 0.01 ? '#2e7d4a' : reportData.balA < -0.01 ? '#c0504a' : '#2e7d4a' }}>{reportData.settlement}</div>
+                    </div>
+                  )}
+
+                  <div style={{ display:'grid', gridTemplateColumns:'1fr 1fr', gap:12 }}>
+                    {[
+                      { label:names.a, color:'#4a7c59', actual:reportData.actualA, owed:reportData.owedA, bal:reportData.balA },
+                      { label:names.b, color:'#6a8fc8', actual:reportData.actualB, owed:reportData.owedB, bal:reportData.balB }
+                    ].map(p => (
+                      <div key={p.label} className="card" style={{ borderColor:p.color+'40' }}>
+                        <div style={{ color:p.color, fontSize:11, letterSpacing:0.8, textTransform:'uppercase', fontWeight:700, marginBottom:12 }}>{p.label}</div>
+                        <div style={{ marginBottom:6 }}>
+                          <div style={{ fontSize:11, color:'#999', fontWeight:600 }}>Actually paid</div>
+                          <div style={{ fontSize:22, fontWeight:300 }}>{fmt(p.actual)}</div>
+                        </div>
+                        <div style={{ marginBottom:6 }}>
+                          <div style={{ fontSize:11, color:'#999', fontWeight:600 }}>Should pay</div>
+                          <div style={{ fontSize:18, fontWeight:300 }}>{fmt(p.owed)}</div>
+                        </div>
+                        <div style={{ marginTop:12, paddingTop:12, borderTop:'1px solid #f0ece4' }}>
+                          <div style={{ fontSize:11, color:'#999', fontWeight:600 }}>Balance</div>
+                          <div style={{ fontSize:18, fontWeight:700, color:p.bal >= 0 ? '#2e7d4a' : '#c0504a' }}>{fmtSigned(p.bal)}</div>
+                        </div>
+                      </div>
+                    ))}
+                  </div>
+
+                  <div className="card" style={{ display:'flex', justifyContent:'space-between', alignItems:'center' }}>
+                    <div>
+                      <div style={{ fontSize:11, color:'#999', letterSpacing:0.8, textTransform:'uppercase', fontWeight:600 }}>Total Spending</div>
+                      <div style={{ fontSize:28, fontWeight:300 }}>{fmt(reportData.total)}</div>
+                    </div>
+                    {reportData.total > 0 && (
+                      <div style={{ width:120 }}>
+                        <div style={{ display:'flex', borderRadius:4, overflow:'hidden' }}>
+                          <div style={{ width:`${(reportData.actualA/reportData.total*100).toFixed(0)}%`, background:'#4a7c59', height:8, borderRadius:'4px 0 0 4px', minWidth:4 }} />
+                          <div style={{ flex:1, background:'#6a8fc8', height:8, borderRadius:'0 4px 4px 0', minWidth:4 }} />
+                        </div>
+                        <div style={{ display:'flex', justifyContent:'space-between', marginTop:6, fontSize:11 }}>
+                          <span style={{ color:'#4a7c59', fontWeight:600 }}>{(reportData.actualA/reportData.total*100).toFixed(0)}%</span>
+                          <span style={{ color:'#6a8fc8', fontWeight:600 }}>{(reportData.actualB/reportData.total*100).toFixed(0)}%</span>
+                        </div>
+                      </div>
+                    )}
+                  </div>
+
+                  <div className="card">
+                    <div style={{ display:'flex', justifyContent:'space-between', alignItems:'center', marginBottom:16 }}>
+                      <div style={{ fontSize:11, color:'#999', letterSpacing:0.8, textTransform:'uppercase', fontWeight:600 }}>By Category</div>
+                      <select value={byCatMonth} onChange={e => setByCatMonth(e.target.value)} style={{ width:'auto', fontSize:13, padding:'6px 10px' }}>
+                        <option value="all">Full year</option>
+                        {MONTHS.map((m,i) => <option key={i} value={i+1}>{m} {reportYear}</option>)}
+                      </select>
+                    </div>
+                    {reportData.byCat.length === 0
+                      ? <div style={{ color:'#bbb', fontSize:14, textAlign:'center', padding:'20px 0' }}>No entries{byCatMonth !== 'all' ? ` for ${MONTHS[parseInt(byCatMonth)-1]}` : ''}.</div>
+                      : <table>
+                          <thead><tr>
+                            <th>Category</th>
+                            <th style={{ textAlign:'right' }}>{names.a}</th>
+                            <th style={{ textAlign:'right' }}>{names.b}</th>
+                            <th style={{ textAlign:'right' }}>Total</th>
+                          </tr></thead>
+                          <tbody>
+                            {reportData.byCat.map(({ cat, catA, catB, catTotal }) => (
+                              <tr key={cat.id}>
+                                <td><div>{cat.name}</div><div style={{ fontSize:11, color:'#999', marginTop:2 }}>{cat.splitA}% / {cat.splitB}%</div></td>
+                                <td style={{ textAlign:'right', color:'#4a7c59', fontWeight:600 }}>{fmt(catA)}</td>
+                                <td style={{ textAlign:'right', color:'#6a8fc8', fontWeight:600 }}>{fmt(catB)}</td>
+                                <td style={{ textAlign:'right' }}>{fmt(catTotal)}</td>
+                              </tr>
+                            ))}
+                          </tbody>
+                          <tfoot><tr>
+                            <td style={{ fontSize:12, color:'#666' }}>{byCatMonth !== 'all' ? `${MONTHS[parseInt(byCatMonth)-1]} ${reportYear}` : `Total ${reportYear}`}</td>
+                            <td style={{ textAlign:'right', color:'#4a7c59' }}>{fmt(reportData.byCatTotalA)}</td>
+                            <td style={{ textAlign:'right', color:'#6a8fc8' }}>{fmt(reportData.byCatTotalB)}</td>
+                            <td style={{ textAlign:'right' }}>{fmt(reportData.byCatTotal)}</td>
+                          </tr></tfoot>
+                        </table>
+                    }
+                  </div>
+
+                  {reportData.total === 0 && (
+                    <div style={{ textAlign:'center', color:'#bbb', padding:'40px 0', fontSize:15 }}>
+                      No entries for {reportYear}.<br /><span style={{ fontSize:13 }}>Add expenses to see your dashboard.</span>
+                    </div>
+                  )}
+                </div>
+              )}
+
+              {/* ===== CATEGORIES ===== */}
+              {tab === 'categories' && (
+                <div style={{ display:'flex', flexDirection:'column', gap:20 }}>
+                  <div className="card">
+                    <div style={{ fontSize:17, fontWeight:600, marginBottom:20 }}>{catForm.editId ? 'Edit Category' : 'New Category'}</div>
+                    <div style={{ display:'flex', flexDirection:'column', gap:14 }}>
+                      <div>
+                        <label style={{ fontSize:11, color:'#999', fontWeight:600, letterSpacing:0.8, display:'block', marginBottom:6, textTransform:'uppercase' }}>Name</label>
+                        <input value={catForm.name} onChange={e => setCatForm({ ...catForm, name:e.target.value })} placeholder="e.g. Groceries, Rent, Leisure…" />
+                      </div>
+                      <div>
+                        <div style={{ display:'flex', justifyContent:'space-between', marginBottom:8 }}>
+                          <label style={{ fontSize:11, color:'#999', fontWeight:600, letterSpacing:0.8, textTransform:'uppercase' }}>Split Responsibility</label>
+                          <div style={{ fontSize:13 }}>
+                            <span style={{ color:'#4a7c59', fontWeight:600 }}>{names.a} {catForm.splitA}%</span>
+                            <span style={{ color:'#ddd', margin:'0 6px' }}>|</span>
+                            <span style={{ color:'#6a8fc8', fontWeight:600 }}>{names.b} {100-catForm.splitA}%</span>
+                          </div>
+                        </div>
+                        <input type="range" min={0} max={100} value={catForm.splitA} onChange={e => setCatForm({ ...catForm, splitA:parseInt(e.target.value) })} style={{ width:'100%' }} />
+                        <div style={{ display:'flex', justifyContent:'space-between', fontSize:11, color:'#bbb', marginTop:4 }}>
+                          <span>0%</span><span>50/50</span><span>100%</span>
+                        </div>
+                      </div>
+                      {catError && <div style={{ color:'#c0504a', fontSize:13 }}>{catError}</div>}
+                      <div style={{ display:'flex', gap:10 }}>
+                        <button className="btn-gold" onClick={saveCategory}>{catForm.editId ? 'Update' : 'Add Category'}</button>
+                        {catForm.editId && <button className="btn-ghost" onClick={() => { setCatForm({ name:'', splitA:50, editId:null }); setCatError(''); }}>Cancel</button>}
+                      </div>
+                    </div>
+                  </div>
+                  <div className="card">
+                    <div style={{ fontSize:11, color:'#999', fontWeight:600, letterSpacing:0.8, textTransform:'uppercase', marginBottom:16 }}>Categories</div>
+                    {categories.length === 0 && <div style={{ color:'#bbb', fontSize:14 }}>No categories yet.</div>}
+                    {categories.map((c,i) => (
+                      <div key={c.id} style={{ display:'flex', alignItems:'center', gap:12, padding:'12px 0', borderBottom: i < categories.length-1 ? '1px solid #f0ece4' : 'none' }}>
+                        <div style={{ flex:1 }}>
+                          <div style={{ fontSize:15, fontWeight:500 }}>{c.name}</div>
+                          <div style={{ marginTop:5, display:'flex', borderRadius:3, overflow:'hidden', height:4, width:120 }}>
+                            <div style={{ width:`${c.splitA}%`, background:'#4a7c59' }} />
+                            <div style={{ flex:1, background:'#6a8fc8' }} />
+                          </div>
+                          <div style={{ fontSize:11, color:'#999', marginTop:3 }}>
+                            <span style={{ color:'#4a7c59', fontWeight:600 }}>{names.a} {c.splitA}%</span> · <span style={{ color:'#6a8fc8', fontWeight:600 }}>{names.b} {c.splitB}%</span>
+                          </div>
+                        </div>
+                        <button className="btn-ghost" onClick={() => editCategory(c)} style={{ padding:'6px 12px' }}>Edit</button>
+                        <button className="btn-danger" onClick={() => deleteCategory(c.id)}>Delete</button>
+                      </div>
+                    ))}
+                  </div>
+                </div>
+              )}
+
+              {/* ===== ADD ENTRY ===== */}
+              {tab === 'entries' && (
+                <div className="card">
+                  <div style={{ fontSize:17, fontWeight:600, marginBottom:24 }}>Add Expense</div>
+                  <div style={{ display:'flex', flexDirection:'column', gap:16 }}>
+                    <div>
+                      <label style={{ fontSize:11, color:'#999', fontWeight:600, letterSpacing:0.8, display:'block', marginBottom:8, textTransform:'uppercase' }}>Paid by</label>
+                      <div style={{ display:'flex', gap:8 }}>
+                        {[{ v:'a', label:names.a, color:'#4a7c59' }, { v:'b', label:names.b, color:'#6a8fc8' }].map(p => (
+                          <button key={p.v} onClick={() => setEntForm({ ...entForm, person:p.v })}
+                            style={{ flex:1, padding:'12px', border:`1.5px solid ${entForm.person===p.v ? p.color : '#e0dcd4'}`, borderRadius:8, background: entForm.person===p.v ? p.color+'12' : 'transparent', color: entForm.person===p.v ? p.color : '#999', fontSize:15, fontWeight:600 }}>
+                            {p.label}
+                          </button>
+                        ))}
+                      </div>
+                    </div>
+                    <div style={{ display:'grid', gridTemplateColumns:'1fr 1fr', gap:12 }}>
+                      <div>
+                        <label style={{ fontSize:11, color:'#999', fontWeight:600, letterSpacing:0.8, display:'block', marginBottom:6, textTransform:'uppercase' }}>Date *</label>
+                        <DateInput value={entForm.date} onChange={v => setEntForm({ ...entForm, date:v })} />
+                      </div>
+                      <div>
+                        <label style={{ fontSize:11, color:'#999', fontWeight:600, letterSpacing:0.8, display:'block', marginBottom:6, textTransform:'uppercase' }}>Amount (€) *</label>
+                        <input type="number" min="0" step="0.01" placeholder="0.00" value={entForm.value} onChange={e => setEntForm({ ...entForm, value:e.target.value })} />
+                      </div>
+                    </div>
+                    <div>
+                      <label style={{ fontSize:11, color:'#999', fontWeight:600, letterSpacing:0.8, display:'block', marginBottom:6, textTransform:'uppercase' }}>Category *</label>
+                      <select value={entForm.categoryId} onChange={e => setEntForm({ ...entForm, categoryId:e.target.value })}>
+                        <option value="">Select a category…</option>
+                        {categories.map(c => <option key={c.id} value={c.id}>{c.name} ({c.splitA}/{c.splitB})</option>)}
+                      </select>
+                    </div>
+                    <div>
+                      <label style={{ fontSize:11, color:'#999', fontWeight:600, letterSpacing:0.8, display:'block', marginBottom:6, textTransform:'uppercase' }}>Comment</label>
+                      <input placeholder="Optional note…" value={entForm.comment} onChange={e => setEntForm({ ...entForm, comment:e.target.value })} />
+                    </div>
+                    {entError && <div style={{ color:'#c0504a', fontSize:13 }}>{entError}</div>}
+                    <button className="btn-gold" onClick={saveEntry} style={{ fontSize:15, padding:'13px' }}>Record Expense</button>
+                  </div>
+                </div>
+              )}
+
+              {/* ===== HISTORY ===== */}
+              {tab === 'history' && (
+                <div style={{ display:'flex', flexDirection:'column', gap:16 }}>
+                  <div style={{ display:'flex', gap:8, flexWrap:'wrap' }}>
+                    <select value={reportYear} onChange={e => setReportYear(parseInt(e.target.value))} style={{ flex:1, minWidth:80 }}>
+                      {years.map(y => <option key={y} value={y}>{y}</option>)}
+                    </select>
+                    <select value={reportCat} onChange={e => setReportCat(e.target.value)} style={{ flex:2, minWidth:120 }}>
+                      <option value="all">All categories</option>
+                      {categories.map(c => <option key={c.id} value={c.id}>{c.name}</option>)}
+                    </select>
+                    <button className="btn-ghost" onClick={() => {
+                      const enriched = [...entries].sort((a,b) => a.date.localeCompare(b.date)).map(e => {
+                        const cat = categories.find(c => c.id === e.categoryId);
+                        return { date:e.date, paid_by: e.person==='a' ? names.a : names.b, category: cat?.name||'Unknown', split_responsibility: cat ? `${names.a} ${cat.splitA}% / ${names.b} ${cat.splitB}%` : '', amount_eur: e.value.toFixed(2), comment: e.comment||'' };
+                      });
+                      const payload = { exported_at: new Date().toISOString(), persons:{ a:names.a, b:names.b }, categories: categories.map(c => ({ name:c.name, split:`${names.a} ${c.splitA}% / ${names.b} ${c.splitB}%` })), entries: enriched };
+                      const base64 = btoa(unescape(encodeURIComponent(JSON.stringify(payload, null, 2))));
+                      const a = document.createElement('a');
+                      a.setAttribute('href', 'data:application/json;base64,' + base64);
+                      a.setAttribute('download', `ledger-export-${new Date().toISOString().slice(0,10)}.json`);
+                      document.body.appendChild(a); a.click(); document.body.removeChild(a);
+                    }} style={{ whiteSpace:'nowrap', padding:'10px 14px' }}>↓ Download</button>
+                    <button className="btn-ghost" onClick={() => {
+                      const input = document.createElement('input');
+                      input.type='file'; input.accept='application/json'; input.style.display='none';
+                      input.onchange = (e) => {
+                        const file = e.target.files[0];
+                        document.body.removeChild(input);
+                        if (!file) return;
+                        const reader = new FileReader();
+                        reader.onload = (ev) => {
+                          try {
+                            const data = JSON.parse(ev.target.result);
+                            if (!data.entries||!data.categories||!data.persons) { setImportError('Invalid file: missing required fields.'); return; }
+                            const importedCats = data.categories.map((c,i) => {
+                              const splitA = parseInt((c.split||'').match(/(\d+)%/)?.[1] ?? 50);
+                              return { id:(Date.now()+i).toString(), name:c.name, splitA, splitB:100-splitA };
+                            });
+                            const catNameToId = {};
+                            importedCats.forEach(c => { catNameToId[c.name] = c.id; });
+                            const importedEntries = data.entries.map((e,i) => ({ id:(Date.now()+1000+i).toString(), date:e.date, value:parseFloat(e.amount_eur), categoryId: catNameToId[e.category]||importedCats[0]?.id||'', person: e.paid_by===data.persons.a ? 'a' : 'b', comment:e.comment||'' }));
+                            setImportError('');
+                            setPendingImport({ cats:importedCats, ents:importedEntries, persons:data.persons });
+                          } catch { setImportError('Failed to parse JSON file.'); }
+                        };
+                        reader.readAsText(file);
+                      };
+                      document.body.appendChild(input); input.click();
+                    }} style={{ whiteSpace:'nowrap', padding:'10px 14px' }}>↑ Import</button>
+                  </div>
+
+                  {importError && <div style={{ background:'#fdf0ee', border:'1px solid #f0c8c0', borderRadius:8, padding:'10px 14px', fontSize:13, color:'#c0504a' }}>{importError} <button onClick={() => setImportError('')} style={{ background:'none', border:'none', color:'#c0504a', cursor:'pointer', float:'right' }}>×</button></div>}
+                  {importSuccess && <div style={{ background:'#eef7f1', border:'1px solid #b0dcc0', borderRadius:8, padding:'10px 14px', fontSize:13, color:'#2e7d4a' }}>{importSuccess}</div>}
+                  {pendingImport && (
+                    <div style={{ background:'#fffbf0', border:'1.5px solid #f0d080', borderRadius:10, padding:'16px 18px' }}>
+                      <div style={{ fontWeight:600, fontSize:14, marginBottom:6 }}>Confirm Import</div>
+                      <div style={{ fontSize:13, color:'#666', marginBottom:14 }}>This will <strong>replace all current data</strong> with <strong>{pendingImport.ents.length} entries</strong> and <strong>{pendingImport.cats.length} categories</strong>. This cannot be undone.</div>
+                      <div style={{ display:'flex', gap:10 }}>
+                        <button className="btn-gold" onClick={() => {
+                          setCategoriesRaw(pendingImport.cats); setEntriesRaw(pendingImport.ents); setNamesRaw(pendingImport.persons); setNameForm(pendingImport.persons);
+                          persist(pendingImport.cats, pendingImport.ents, pendingImport.persons);
+                          setPendingImport(null);
+                          setImportSuccess(`Imported ${pendingImport.ents.length} entries successfully.`);
+                          setTimeout(() => setImportSuccess(''), 4000);
+                        }}>Yes, import</button>
+                        <button className="btn-ghost" onClick={() => setPendingImport(null)}>Cancel</button>
+                      </div>
+                    </div>
+                  )}
+
+                  <div className="card" style={{ padding:0, overflowX:'auto' }}>
+                    <table>
+                      <thead><tr>
+                        <SortTh col="date"     label="Date" />
+                        <SortTh col="person"   label="Who" />
+                        <SortTh col="category" label="Category" />
+                        <SortTh col="value"    label="Amount" style={{ textAlign:'right' }} />
+                        <th>Comment</th><th></th>
+                      </tr></thead>
+                      <tbody>
+                        {reportData.filtered.length === 0 && (
+                          <tr><td colSpan={6} style={{ textAlign:'center', color:'#bbb', padding:'40px' }}>No entries found.</td></tr>
+                        )}
+                        {[...reportData.filtered].sort((a,b) => {
+                          let av, bv;
+                          if (sortCol === 'date')     { av = a.date; bv = b.date; }
+                          else if (sortCol === 'person')   { av = a.person==='a' ? names.a : names.b; bv = b.person==='a' ? names.a : names.b; }
+                          else if (sortCol === 'category') { av = categories.find(c=>c.id===a.categoryId)?.name||''; bv = categories.find(c=>c.id===b.categoryId)?.name||''; }
+                          else if (sortCol === 'value')    { av = a.value; bv = b.value; }
+                          if (av < bv) return sortDir === 'asc' ? -1 : 1;
+                          if (av > bv) return sortDir === 'asc' ?  1 : -1;
+                          return 0;
+                        }).map(e => {
+                          const cat = categories.find(c => c.id === e.categoryId);
+                          const pColor = e.person==='a' ? '#4a7c59' : '#6a8fc8';
+                          if (editingId === e.id) return (
+                            <tr key={e.id} className="edit-row">
+                              <td><DateInput value={editForm.date} onChange={v => setEditForm({ ...editForm, date:v })} style={{ width:150 }} /></td>
+                              <td><select className="edit-input" value={editForm.person} onChange={ev => setEditForm({ ...editForm, person:ev.target.value })} style={{ width:100 }}>
+                                <option value="a">{names.a}</option><option value="b">{names.b}</option>
+                              </select></td>
+                              <td><select className="edit-input" value={editForm.categoryId} onChange={ev => setEditForm({ ...editForm, categoryId:ev.target.value })} style={{ width:130 }}>
+                                {categories.map(c => <option key={c.id} value={c.id}>{c.name}</option>)}
+                              </select></td>
+                              <td><input className="edit-input" type="number" min="0" step="0.01" value={editForm.value} onChange={ev => setEditForm({ ...editForm, value:ev.target.value })} style={{ width:90, textAlign:'right' }} /></td>
+                              <td><input className="edit-input" value={editForm.comment} onChange={ev => setEditForm({ ...editForm, comment:ev.target.value })} placeholder="Comment…" /></td>
+                              <td style={{ whiteSpace:'nowrap' }}>
+                                <div style={{ display:'flex', gap:5 }}>
+                                  <button className="btn-save" onClick={() => saveEdit(e.id)}>Save</button>
+                                  <button className="btn-edit" onClick={() => setEditingId(null)}>✕</button>
+                                </div>
+                              </td>
+                            </tr>
+                          );
+                          return (
+                            <tr key={e.id}>
+                              <td style={{ fontSize:13, whiteSpace:'nowrap', color:'#666' }}>{fmtDate(e.date)}</td>
+                              <td><span style={{ color:pColor, fontSize:13, fontWeight:600 }}>{e.person==='a' ? names.a : names.b}</span></td>
+                              <td style={{ fontSize:14 }}>{cat?.name||'?'}</td>
+                              <td style={{ textAlign:'right', fontSize:14, fontWeight:600 }}>{fmt(e.value)}</td>
+                              <td style={{ fontSize:13, color:'#999', maxWidth:120, overflow:'hidden', textOverflow:'ellipsis', whiteSpace:'nowrap' }}>{e.comment}</td>
+                              <td style={{ whiteSpace:'nowrap' }}>
+                                <div style={{ display:'flex', gap:5 }}>
+                                  <button className="btn-edit" onClick={() => startEdit(e)}>Edit</button>
+                                  <button className="btn-danger" onClick={() => deleteEntry(e.id)}>×</button>
+                                </div>
+                              </td>
+                            </tr>
+                          );
+                        })}
+                      </tbody>
+                    </table>
+                  </div>
+                </div>
+              )}
+
+              {/* ===== SETTINGS ===== */}
+              {tab === 'settings' && (
+                <div className="card">
+                  <div style={{ fontSize:17, fontWeight:600, marginBottom:24 }}>Settings</div>
+                  <div style={{ display:'flex', flexDirection:'column', gap:14 }}>
+                    <div>
+                      <label style={{ fontSize:11, color:'#999', fontWeight:600, letterSpacing:0.8, display:'block', marginBottom:6, textTransform:'uppercase' }}>Person A Name</label>
+                      <input value={nameForm.a} onChange={e => setNameForm({ ...nameForm, a:e.target.value })} />
+                    </div>
+                    <div>
+                      <label style={{ fontSize:11, color:'#999', fontWeight:600, letterSpacing:0.8, display:'block', marginBottom:6, textTransform:'uppercase' }}>Person B Name</label>
+                      <input value={nameForm.b} onChange={e => setNameForm({ ...nameForm, b:e.target.value })} />
+                    </div>
+                    <button className="btn-gold" onClick={() => setNames(nameForm)}>Save Names</button>
+                  </div>
+                </div>
+              )}
+
+            </div>
+          </div>
+
+          {/* BOTTOM NAV */}
+          <div style={{ position:'fixed', bottom:0, left:0, right:0, background:'#fff', borderTop:'1px solid #e8e4dc', display:'flex', justifyContent:'center', boxShadow:'0 -2px 12px rgba(0,0,0,.06)' }}>
+            <div style={{ display:'flex', maxWidth:800, width:'100%' }}>
+              {tabs.map(t => (
+                <button key={t.id} onClick={() => setTab(t.id)}
+                  style={{ flex:1, padding:'14px 4px 12px', background:'transparent', border:'none', color: tab===t.id ? '#4a7c59' : '#bbb', display:'flex', flexDirection:'column', alignItems:'center', gap:3, borderTop:`2px solid ${tab===t.id ? '#4a7c59' : 'transparent'}`, transition:'all .2s' }}>
+                  <span style={{ fontSize:16 }}>{t.icon}</span>
+                  <span style={{ fontSize:10, fontWeight:600, letterSpacing:0.5 }}>{t.label}</span>
+                </button>
+              ))}
+            </div>
+          </div>
+        </div>
+      );
+    }
+
+    const root = ReactDOM.createRoot(document.getElementById('root'));
+    root.render(<App />);
+  </script>
+</body>
+</html>
